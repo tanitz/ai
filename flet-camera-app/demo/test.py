@@ -1,12 +1,14 @@
-import matching as mt
 import cv2
-import os
+import sys, os
+# เพิ่ม project root เพื่อให้ import หา opencv_matching
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+import opencv_matching.matching as mt
 import math
 import numpy as np
 
 # Example paths (update to your images)
-template1 = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/temp1.jpg'
-template2 = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/temp3.png'
+template1 = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/temp2.jpg'
+template2 = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/temp4.png'
 source = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/Image_21.png'
 
 def _resolve_path(p: str) -> str:

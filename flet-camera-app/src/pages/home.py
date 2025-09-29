@@ -1,3 +1,4 @@
+from logging import log
 import queue
 import flet as ft
 import base64
@@ -7,6 +8,9 @@ import time
 import components.tcpserver as tcpserver
 import os
 import inspect
+import numpy as np
+# from src.components.camera_workers import  HikrobotCameraWorker
+from components.camera_workers import HikrobotCameraWorker
 
 
 def build(page: ft.Page, shared: dict) -> ft.Control:
@@ -20,17 +24,17 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
                 "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
                 "AAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII="
             ),
-            width=640,
-            height=480,
+            width=640*1.3,
+            height=480*1.28,
             fit=ft.ImageFit.CONTAIN,
-            border_radius=ft.border_radius.all(8),
+            border_radius=ft.border_radius.all(10),
         )
 
         camera_frame = ft.Container(
             content=camera_img,
             width=640*1.3,
             height=480*1.3,
-            padding=8,
+            padding=0,
             bgcolor=ft.Colors.with_opacity(0.04, ft.Colors.BLACK),
             border_radius=ft.border_radius.all(10),
             alignment=ft.alignment.center,
@@ -42,6 +46,10 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
         "running": False,
         "thread": None,
         "capture": None,
+        # --- camera worker state ---
+        "camera_worker": None,
+        "camera_type": "hikrobot",  # "usb" หรือ "hikrobot"
+        "device_index": 0,
         # --- grid state ---
         "rows": 5,   # เริ่มต้น 8 แถว
         "cols": 8,   # เริ่มต้น 6 คอลัมน์
@@ -52,11 +60,16 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
         "processing": False,
         "processing_thread": None,
         "last_frame": None,
+        "last_frame_b64": None,
         "tcp_host": "127.0.0.1",          # <-- added
         "tcp_port": 5001,               # <-- added
         "tcp_server": None,
         "message_queue": None,
         "counter": 0,
+        # next grid cell to mark (row-major index)
+        "grid_next_mark": 0,
+        # flat list of grid cell controls (populated in build_grid)
+        "grid_cells": [],
         
     }
 
@@ -75,7 +88,7 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
     # --------- เพิ่ม: ระบบ log พื้นหลังสำหรับ result_output ----------
     # สร้างคิวและเธรดอัปเดตข้อความ (ทำครั้งแรกเท่านั้น)
     if "ui_log_initialized" not in shared:
-        shared["ui_log_initialized"] = True
+        shared["ui_log_initialized"] = Trueห
         shared["_ui_log_queue"] = queue.Queue()
         shared["_ui_log_running"] = True
 
@@ -118,6 +131,10 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
                 continue
             # เดิม: ui_set_result(f"MSG: {msg}")
             log(f"MSG: {msg}")
+            try:
+                log(f"TCP RAW: {msg}")
+            except Exception:
+                pass
 
     def start_tcp_server():
         if state["server_running"]:
@@ -193,51 +210,102 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
         state["processing"] = True
         log("Processing started...")
 
-        def _consume_message():
-            if not state["processing"]:
-                return
+        # create a dedicated background thread that blocks on message_queue.get()
+        def _worker_loop():
             q = state.get("message_queue")
-            if not q:
-                # ยังไม่มีคิว -> รอแล้วลองใหม่
-                threading.Timer(0.2, _consume_message).start()
-                return
-            try:
-                msg = q.get(timeout=0.5)
-            except queue.Empty:
-                # ไม่มีข้อความตอนนี้ -> ลองใหม่
-                threading.Timer(0.1, _consume_message).start()
-                return
-            if msg is None:
-                # ข้าม (sentinel) แล้วฟังต่อ
-                threading.Timer(0.01, _consume_message).start()
-                return
-            
-            text = str(msg).strip()
-            if text == "Capture:1":
-                log("done capture1")
-            elif text == "finnish":
-                log("finnished")
-                increment_counter()
+            # wait until queue exists
+            while state["processing"] and q is None:
+                time.sleep(0.05)
+                q = state.get("message_queue")
+                if not q:
+                    return
+
+            # Use blocking get() to avoid busy polling.
+            while state["processing"]:
+                try:
+                    msg = q.get()  # block until a message (or sentinel) arrives
+                except Exception:
+                    continue
+                try:
+                    log(f"TCP RAW: {msg}")
+                except Exception:
+                    pass
+                if msg is None:
+                    # if processing has been cleared, break out cleanly
+                    if not state["processing"]:
+                        break
+                    else:
+                        # ignore spurious sentinel while still running
+                        continue
+
+                text = str(msg).strip()
+                #เงื่อนไขพ
+                # handle important messages:
+                if text == "Capture:1":
+                    # อัปเดตภาพทันทีจากเฟรมล่าสุด (ไม่ต้องผ่าน heavy UI logging)
+                    try:
+                        trigger_capture()
+                    except Exception:
+                        pass
+                    # อาจ log แบบ minimal ถ้าต้องการ
+                    # log("done capture1")
+                elif text.lower() in ("finnish", "finish"):
+                    try:
+                        increment_counter()
+                    except Exception:
+                        pass
+                else:
+                    # drop or handle non-critical messages without UI spam.
+                    # If you need to debug, uncomment the next line.
+                    # log(f"MSG: {text}")
+                    pass
+
+        t = threading.Thread(target=_worker_loop, daemon=True, name="TCPProcessingThread")
+        state["processing_thread"] = t
+        t.start()
+
+    def trigger_capture():
+        """อัปเดต UI ด้วยเฟรมล่าสุดที่เก็บไว้ (เรียกเมื่อได้รับ Capture:1 หรือเรียกจากซอฟต์แวร์)"""
+        b64 = state.get("last_frame_b64")
+        if not b64:
+            return
+        def _do():
+            if hasattr(camera_frame.content, 'src_base64'):
+                camera_frame.content.src_base64 = b64
             else:
-                log(f"MSG: {text}")
+                camera_frame.content.src = f"data:image/png;base64,{b64}"
+            try:
+                page.update()
+            except Exception:
+                pass
+        try:
+            page.invoke_later(_do)
+        except Exception:
+            _do()
 
-            # ต่อรอบถัดไป
-            threading.Timer(0.0, _consume_message).start()
-
-        # เริ่มรอบแรกในเธรด
-        threading.Timer(0.0, _consume_message).start()
+    # expose to other modules / UI to trigger capture
+    shared["trigger_capture"] = trigger_capture
 
     def processing_stop():
         if not state["processing"]:
             return
+        # signal thread to stop
         state["processing"] = False
-        # ใส่ None ปลด block (ถ้ามีใครรอ)
         q = state.get("message_queue")
+        # put sentinel to unblock immediately
         if q:
             try:
                 q.put_nowait(None)
             except Exception:
                 pass
+        # join thread briefly (non-blocking behaviour)
+        t = state.get("processing_thread")
+        if t and t.is_alive():
+            try:
+                t.join(timeout=0.2)
+            except Exception:
+                pass
+        state["processing_thread"] = None
         log("Processing stopped.")
 
     def toggle_server(e):
@@ -268,66 +336,84 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
         result_output.value = "RESET. TCP Server stopped."
         result_output.update()
 
-    def camera_worker(cam_index=0):
+    def on_frame_ready(frame):
+        """Callback เมื่อได้เฟรมใหม่จาก camera worker"""
         try:
-            cap = cv2.VideoCapture(cam_index)
-            state["capture"] = cap
-            if not cap or not cap.isOpened():
-                ui_set_result(f"Camera {cam_index} not opened.")
-                return
-            while state["running"]:
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    time.sleep(0.05)
-                    continue
-                ok, im_arr = cv2.imencode('.png', frame)
-                if not ok:
-                    time.sleep(0.05)
-                    continue
-                im_b64 = base64.b64encode(im_arr.tobytes()).decode('utf-8')
+            # เก็บเฟรมดิบไว้สำหรับการประมวลผล/แคปเจอร์ภายหลัง
+            # เก็บทั้งเฟรมดิบและ base64 ไว้ (แต่ไม่อัปเดต UI ตรงนี้)
+            state["last_frame"] = frame
+            ok, im_arr = cv2.imencode('.png', frame)
+            if ok:
+                state["last_frame_b64"] = base64.b64encode(im_arr.tobytes()).decode('utf-8')
+        except Exception as e:
+            log(f"Frame update error: {e}")
 
-                def update_img(b64=im_b64):
-                    if hasattr(camera_frame.content, 'src_base64'):
-                        camera_frame.content.src_base64 = b64
-                    try:
-                        page.update()
-                    except Exception:
-                        pass
-
-                try:
-                    page.invoke_later(update_img)
-                except Exception:
-                    update_img()
-
-                time.sleep(0.03)
-        finally:
-            if state["capture"]:
-                try:
-                    state["capture"].release()
-                except Exception:
-                    pass
-            state["capture"] = None
-            state["running"] = False
+    def on_camera_error(error_msg):
+        """Callback เมื่อเกิด error ในการเชื่อมต่อกล้อง"""
+        log(f"Camera error: {error_msg}")
+        # หยุดการทำงานและรีเซ็ต UI
+        state["running"] = False
+        if hasattr(camera_frame.content, 'src'):
+            camera_frame.content.src = (
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                "AAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII="
+            )
 
     def start(cam_index=0):
         if state["running"]:
             return
+        
+        log("Starting camera...")
         state["running"] = True
-        state["thread"] = threading.Thread(target=camera_worker, args=(cam_index,), daemon=True)
-        state["thread"].start()
+        
+        try:
+            # ลองใช้ Hikrobot ก่อนถ้ามี
+            
+            log("Initializing Hikrobot camera...")
+            worker = HikrobotCameraWorker()
+            state["camera_type"] = "hikrobot"
+
+            
+            # เชื่อมต่อ callbacks
+            worker.connect_frame_ready(on_frame_ready)
+            worker.connect_error_occurred(on_camera_error)
+            
+            state["camera_worker"] = worker
+            worker.start()
+            
+            log(f"Camera started ({state['camera_type']})")
+            
+        except Exception as e:
+            log(f"Failed to start camera: {e}")
+            state["running"] = False
 
     def stop():
         if not state["running"]:
             return
+        
+        log("Stopping camera...")
         state["running"] = False
-        if state["thread"] is not None:
-            state["thread"].join(timeout=1)
+        
+        # หยุด camera worker
+        worker = state.get("camera_worker")
+        if worker:
+            try:
+                worker.stop()
+                worker.wait(timeout=2000)  # รอ 2 วินาที
+                worker.deleteLater()
+            except Exception as e:
+                log(f"Camera stop error: {e}")
+        
+        state["camera_worker"] = None
+        
         # reset placeholder
         if hasattr(camera_frame.content, 'src'):
             camera_frame.content.src = (
                 "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
                 "AAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII="
             )
+        
+        log("Camera stopped")
 
     # register start/stop into shared so app can call stop when switching views
     shared["start_camera"] = start
@@ -335,12 +421,12 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
 
     def toggle(e):
         if not state["running"]:
-            
-            connect_btn.text = "Disconnect Camera"
+            start(state["device_index"])
+            connect_btn.text = "DISCONNECT"
             connect_btn.icon = ft.Icons.VIDEOCAM_OFF
         else:
-            
-            connect_btn.text = "Connect Camera"
+            stop()
+            connect_btn.text = "CONNECT"
             connect_btn.icon = ft.Icons.VIDEOCAM
         connect_btn.update()
 
@@ -371,21 +457,33 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
         # Rebuild grid cells; avoid calling update() before this control
         # is actually attached to the page to prevent AssertionError.
         rows_ui = []
+        cells_flat = []
+        total_cols = max(0, state.get("cols", 0))
         for r in range(state["rows"]):
             row_cells = []
-            for c in range(state["cols"]):
+            for c in range(total_cols):
                 size = state["cell_size"]
-                row_cells.append(
-                    ft.Container(
-                        width=size,
-                        height=size,
-                        bgcolor=ft.Colors.BLUE_400,
-                        border_radius=2,
-                        tooltip=f"({r},{c}) px",
-                    )
+                idx = r * state["cols"] + c
+                # if this index has already been marked, show green
+                if idx < state.get("grid_next_mark", 0):
+                    color = ft.Colors.GREEN_400
+                else:
+                    color = ft.Colors.BLUE_400
+                cell = ft.Container(
+                    width=size,
+                    height=size,
+                    bgcolor=color,
+                    border_radius=2,
+                    tooltip=f"({r},{c}) px",
                 )
+                row_cells.append(cell)
+                cells_flat.append(cell)
             rows_ui.append(ft.Row(row_cells, spacing=2))
         grid_container.controls = rows_ui
+        # store flat cell list for later marking
+        state["grid_cells"] = cells_flat
+        # clamp next_mark so it doesn't exceed current cell count
+        state["grid_next_mark"] = min(state.get("grid_next_mark", 0), len(cells_flat))
         pixel_count_text.value = (
             f"{state['rows']} x {state['cols']} x {state['layer_size']} = {state['rows'] * state['cols'] * state['layer_size']} Box"
         )
@@ -544,6 +642,11 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
 
     def increment_counter():
         state["counter"] += 1
+        # mark the next grid cell (if any)
+        try:
+            mark_next_grid_cell()
+        except Exception:
+            pass
         def _():
             counter_text.value = f"COUNTER : {state['counter']}"
             counter_text.update()
@@ -551,6 +654,50 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
             page.invoke_later(_)
         except Exception:
             _()
+
+    def mark_next_grid_cell():
+        """Mark the next grid cell (row-major) green and advance the pointer."""
+        seq_idx = state.get("grid_next_mark", 0)
+        cells = state.get("grid_cells", [])
+        rows = int(state.get("rows", 0))
+        cols = int(state.get("cols", 0))
+        total = len(cells)
+        if not cells or seq_idx >= total or rows <= 0 or cols <= 0:
+            return
+
+        # Map sequence index (k) -> flat row-major index using column-major
+        # zig-zag ordering: for column j (0-based): if j%2==0 -> top->bottom,
+        # else bottom->top. Each column contains 'rows' entries.
+        def seq_to_flat(k: int):
+            j = k // rows  # column index
+            t = k % rows   # offset within column
+            if j >= cols:
+                return None
+            if (j % 2) == 0:
+                r = t
+            else:
+                r = rows - 1 - t
+            return r * cols + j
+
+        flat_idx = seq_to_flat(seq_idx)
+        if flat_idx is None or flat_idx < 0 or flat_idx >= total:
+            # out of range (safety)
+            return
+
+        def _mark():
+            try:
+                cells[flat_idx].bgcolor = ft.Colors.GREEN_400
+                cells[flat_idx].update()
+            except Exception:
+                pass
+
+        try:
+            page.invoke_later(_mark)
+        except Exception:
+            _mark()
+
+        # advance pointer
+        state["grid_next_mark"] = seq_idx + 1
 
     header_card_R = ft.Container(
         content=ft.Column(
@@ -614,7 +761,7 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
         on_click=toggle,
         style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=12), padding=20),
         height=50,
-        width=150,
+        width=155,
     )
 
     start_btn = ft.FilledButton(
