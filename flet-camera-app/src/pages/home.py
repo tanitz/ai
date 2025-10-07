@@ -11,6 +11,8 @@ import inspect
 import numpy as np
 # from src.components.camera_workers import  HikrobotCameraWorker
 from components.camera_workers import HikrobotCameraWorker
+from components.pick import find_compressor as find_pick
+from components.place import find_compressor as find_place
 
 
 def build(page: ft.Page, shared: dict) -> ft.Control:
@@ -88,7 +90,7 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
     # --------- เพิ่ม: ระบบ log พื้นหลังสำหรับ result_output ----------
     # สร้างคิวและเธรดอัปเดตข้อความ (ทำครั้งแรกเท่านั้น)
     if "ui_log_initialized" not in shared:
-        shared["ui_log_initialized"] = Trueห
+        shared["ui_log_initialized"] = True
         shared["_ui_log_queue"] = queue.Queue()
         shared["_ui_log_running"] = True
 
@@ -244,11 +246,40 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
                 if text == "Capture:1":
                     # อัปเดตภาพทันทีจากเฟรมล่าสุด (ไม่ต้องผ่าน heavy UI logging)
                     try:
-                        trigger_capture()
-                    except Exception:
-                        pass
+                        # img = trigger_capture()
+                        img = state.get("last_frame")
+                        if len(img.shape) == 2:
+                            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+                        # source = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/Image_21.png'
+                        # img = cv2.imread(source)
+                        fc = find_pick(img)
+                        res = fc.match()
+                        log(f"Center: {res['center']}, Angle: {res['angle']}")
+                        if res["result_image"] is not None:
+                            update_camera_with_image(res["result_image"])
+                    except Exception as ex:
+                        log(f"Capture error: {ex}")
                     # อาจ log แบบ minimal ถ้าต้องการ
                     # log("done capture1")
+
+                elif text == "Capture:2":
+                    try:
+                        # img = trigger_capture()
+                        img = state.get("last_frame")
+                        if len(img.shape) == 2:
+                            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+                        # source = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/base_new_picture/Image_37.png'
+                        # img = cv2.imread(source)
+                        fc = find_place(img)
+                        res = fc.match()
+                        log(f"Center: {res['center']}, Angle: {res['angle']}")
+                        if res["result_image"] is not None:
+                            update_camera_with_image(res["result_image"])
+                    except Exception as ex:
+                        log(f"Capture error: {ex}")
+
+                
+
                 elif text.lower() in ("finnish", "finish"):
                     try:
                         increment_counter()
@@ -267,15 +298,19 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
     def trigger_capture():
         """อัปเดต UI ด้วยเฟรมล่าสุดที่เก็บไว้ (เรียกเมื่อได้รับ Capture:1 หรือเรียกจากซอฟต์แวร์)"""
         b64 = state.get("last_frame_b64")
+
         if not b64:
             return
         def _do():
             if hasattr(camera_frame.content, 'src_base64'):
                 camera_frame.content.src_base64 = b64
+                # output = b64 #
             else:
-                camera_frame.content.src = f"data:image/png;base64,{b64}"
+                camera_frame.content.src = f"data:image/png;base64,{b64}" 
+                # output = b64 #
             try:
                 page.update()
+                # return output #
             except Exception:
                 pass
         try:
@@ -285,6 +320,33 @@ def build(page: ft.Page, shared: dict) -> ft.Control:
 
     # expose to other modules / UI to trigger capture
     shared["trigger_capture"] = trigger_capture
+
+    def update_camera_with_image(img: np.ndarray):
+        """อัปเดตภาพกล้องด้วย result_image ที่ประมวลผลแล้ว (ไม่ทับ last_frame ดิบ)"""
+        if img is None:
+            return
+        try:
+            ok, im_arr = cv2.imencode(".png", img)
+            if not ok:
+                return
+            b64 = base64.b64encode(im_arr.tobytes()).decode("utf-8")
+        except Exception as e:
+            log(f"Encode result_image error: {e}")
+            return
+
+        def _do():
+            try:
+                if hasattr(camera_frame.content, 'src_base64'):
+                    camera_frame.content.src_base64 = b64
+                else:
+                    camera_frame.content.src = f"data:image/png;base64,{b64}"
+                camera_frame.update()
+            except Exception:
+                pass
+        try:
+            page.invoke_later(_do)
+        except Exception:
+            _do()
 
     def processing_stop():
         if not state["processing"]:

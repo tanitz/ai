@@ -19,7 +19,7 @@ def _locate_and_add_mvimport_paths():
     base_dir = os.path.dirname(os.path.abspath(__file__))
     bits = struct.calcsize('P') * 8
     arch = '64' if bits == 64 else '32'
-
+    
     candidates = [
         os.path.join(base_dir, '..', 'MvImport'),
         os.path.join(base_dir, '..', '..', 'MvImport'),

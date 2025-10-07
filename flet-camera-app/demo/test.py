@@ -8,7 +8,7 @@ import numpy as np
 
 # Example paths (update to your images)
 template1 = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/temp2.jpg'
-template2 = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/temp4.png'
+template2 = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/t5.png'
 source = '/home/iiot-b20/Documents/Robotvision/flet-camera-app/image_comppressor_picture/Image_21.png'
 
 def _resolve_path(p: str) -> str:
@@ -47,7 +47,7 @@ if template2_img is None:
 
 dll_path = mt.find_library_path()
 params1 = mt.MatchingParams(maxCount=1, scoreThreshold=0.6, iouThreshold=0.8, angle=5.0)
-params2 = mt.MatchingParams(maxCount=1, scoreThreshold=0.4, iouThreshold=0.6, angle=1.0)
+params2 = mt.MatchingParams(maxCount=1, scoreThreshold=0.5, iouThreshold=0.7, angle=1.0)
 matcher1 = mt.create_matcher_for_template(template1_img, dll_path, params1)
 matcher2 = mt.create_matcher_for_template(template2_img, dll_path, params2)
 
